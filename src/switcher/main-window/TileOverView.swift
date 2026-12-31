@@ -1,0 +1,160 @@
+import Cocoa
+
+class TileOverView: FlippedView {
+    var quitButton = TrafficLightButton(.quit, NSLocalizedString("Quit app", comment: ""))
+    var closeButton = TrafficLightButton(.close, NSLocalizedString("Close window", comment: ""))
+    var minimizeButton = TrafficLightButton(.miniaturize, NSLocalizedString("Minimize/Deminimize window", comment: ""))
+    var maximizeButton = TrafficLightButton(.fullscreen, NSLocalizedString("Fullscreen/Defullscreen window", comment: ""))
+    var isShowingWindowControls = false
+    weak var scrollView: ScrollView?
+    var previousTarget: TileView?
+    private var previousHoveredButton: TrafficLightButton?
+
+    var windowControlButtons: [TrafficLightButton] { [quitButton, closeButton, minimizeButton, maximizeButton] }
+
+    // periphery:ignore - AppKit private overrides, found by the ObjC runtime rather than called
+    @objc func _windowChangedKeyState() {}
+    // periphery:ignore - AppKit private overrides, found by the ObjC runtime rather than called
+    @objc func _layoutSubtreeWithOldSize(_ oldSize: NSSize) {}
+
+    convenience init() {
+        self.init(frame: .zero)
+        wantsLayer = true
+        layer!.masksToBounds = false
+        for button in windowControlButtons {
+            addSubview(button)
+            button.isHidden = true
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        for button in windowControlButtons {
+            guard !button.isHidden, button.window_?.id == SwitcherSession.current?.hoveredTarget else { continue }
+            let buttonPoint = button.convert(point, from: self)
+            if button.bounds.contains(buttonPoint) {
+                return button.hitTest(button.convert(point, from: self))
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Mouse hover management
+
+    func updateHover(at screenPoint: CGPoint) {
+        guard let scrollView, !scrollView.isCurrentlyScrolling, !TilesView.hasMarkedText(), !ContextMenuEvents.isMenuOpen else { return }
+        let location = convert(TilesPanel.shared.convertPoint(fromScreen: screenPoint), from: nil)
+        let newTarget = SearchDiscoveryHint.shared.contains(screenPoint) ? nil : findTarget(location)
+        if let target = newTarget ?? previousTarget {
+            let statusFrame = target.convert(target.statusIcons.frame, to: superview)
+            if statusFrame.contains(location) {
+                target.statusIcons.ensureTooltipsInstalled()
+            }
+        }
+        guard newTarget !== previousTarget || newTarget?.window_?.id != SwitcherSession.current?.hoveredTarget else {
+            updateButtonHover(location)
+            return
+        }
+        caTransaction {
+            if let newTarget {
+                newTarget.mouseMoved()
+                showWindowControls(for: newTarget)
+            } else {
+                resetHoveredWindow()
+            }
+            previousTarget = newTarget
+            updateButtonHover(location)
+        }
+    }
+
+    /// Find the TrafficLightButton at the given point (in TileOverView's coordinate space)
+    func findButton(_ location: NSPoint) -> TrafficLightButton? {
+        guard isShowingWindowControls else { return nil }
+        for button in windowControlButtons where !button.isHidden && button.window_?.id == SwitcherSession.current?.hoveredTarget {
+            let buttonPoint = button.convert(location, from: self)
+            if button.bounds.contains(buttonPoint) {
+                return button
+            }
+        }
+        return nil
+    }
+
+    private func updateButtonHover(_ location: NSPoint) {
+        let newHoveredButton = findButton(location)
+        guard newHoveredButton !== previousHoveredButton else { return }
+        if let old = previousHoveredButton {
+            old.isMouseOver = false
+            old.needsDisplay = true
+        }
+        if let new = newHoveredButton {
+            new.isMouseOver = true
+            new.needsDisplay = true
+        }
+        previousHoveredButton = newHoveredButton
+    }
+
+    func findTarget(_ location: NSPoint) -> TileView? {
+        guard let documentView = superview else { return nil }
+        for case let view as TileView in documentView.subviews {
+            let frame = view.frame
+            let expandedFrame = CGRect(x: frame.minX - (App.shared.userInterfaceLayoutDirection == .leftToRight ? 0 : 1), y: frame.minY, width: frame.width + 1, height: frame.height + 1)
+            if expandedFrame.contains(location) {
+                return view
+            }
+        }
+        return nil
+    }
+
+    func resetHoveredWindow() {
+        previousTarget = nil
+        guard let session = SwitcherSession.current, session.hoveredTarget != nil else { return hideWindowControls() }
+        session.clearHover()
+        App.requestPresentation(.selection, for: session)
+        hideWindowControls()
+    }
+
+    // MARK: - Window controls
+
+    func showWindowControls(for view: TileView) {
+        guard Preferences.effectiveAppearanceStyle(SwitcherSession.activeShortcutIndex) == .thumbnails else { hideWindowControls(); return }
+        let shouldShow = !Preferences.hideColoredCircles && !Appearance.hideThumbnails
+        guard shouldShow, let window = view.window_ else { hideWindowControls(); return }
+        isShowingWindowControls = true
+        maximizeButton.showsExitFullscreen = window.isFullscreen
+        for button in windowControlButtons { button.window_ = window }
+        let thumbnailOrigin = NSPoint(
+            x: view.frame.origin.x + view.thumbnail.frame.origin.x,
+            y: view.frame.origin.y + view.thumbnail.frame.origin.y
+        )
+        let thumbnailWidth = view.thumbnail.frame.width
+        var xOffset = CGFloat(3)
+        var yOffset = CGFloat(2)
+        for button in windowControlButtons {
+            let shouldHide =
+                (button.type == .quit && !window.application.canBeQuit()) ||
+                (button.type == .close && !window.canBeClosed()) ||
+                ((button.type == .miniaturize || button.type == .fullscreen) && !window.canBeMinDeminOrFullscreened())
+            if button.isHidden != shouldHide {
+                button.isHidden = shouldHide
+            }
+            assignIfDifferent(&button.frame.origin, NSPoint(x: thumbnailOrigin.x + xOffset, y: thumbnailOrigin.y + yOffset))
+            xOffset += TrafficLightButton.size + TrafficLightButton.spacing
+            if xOffset + TrafficLightButton.size > thumbnailWidth {
+                xOffset = 3
+                yOffset += TrafficLightButton.size + TrafficLightButton.spacing
+            }
+        }
+    }
+
+    func hideWindowControls() {
+        guard isShowingWindowControls else { return }
+        isShowingWindowControls = false
+        if let old = previousHoveredButton {
+            old.isMouseOver = false
+            old.needsDisplay = true
+            previousHoveredButton = nil
+        }
+        for button in windowControlButtons {
+            button.isHidden = true
+        }
+    }
+}
